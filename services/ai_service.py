@@ -12,7 +12,7 @@ from datetime import datetime
 genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 
 # Ikki model - Flash tez va bepul, Pro aqlli
-flash_model = genai.GenerativeModel("gemini-2.0-flash-exp")
+flash_model = genai.GenerativeModel("gemini-2.0-flash")
 pro_model = genai.GenerativeModel("gemini-1.5-pro")
 
 SYSTEM_PROMPT = """Siz shaxsiy AI yordamchisiz. Foydalanuvchi o'zbek tilida gaplashadi.
