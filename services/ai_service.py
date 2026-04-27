@@ -1,19 +1,64 @@
 """
 Gemini AI Service
-Gemini Flash - tez va bepul (kunlik savollar)
-Gemini Pro - murakkab tahlillar uchun
+gemini-1.5-flash - bepul tier ko'proq (1500 req/kun)
+Retry + backoff - 429 xatolarida avtomatik qayta urinish
 """
 
 import google.generativeai as genai
 import os
 import json
+import asyncio
+import time
 from datetime import datetime
 
 genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 
-# Ikki model - Flash tez va bepul, Pro aqlli
-flash_model = genai.GenerativeModel("gemini-2.0-flash")
+# gemini-1.5-flash: 1500 req/kun bepul (gemini-2.0-flash dan ko'p)
+# gemini-1.5-flash-8b: eng ko'p bepul quota
+flash_model = genai.GenerativeModel("gemini-1.5-flash")
 pro_model = genai.GenerativeModel("gemini-1.5-pro")
+
+# Rate limiting - so'rovlar orasida minimal vaqt
+_last_request_time = 0
+MIN_REQUEST_INTERVAL = 1.0  # sekundda 1 ta so'rov max
+
+
+async def _rate_limited_generate(model, prompt, max_retries=3):
+    """429 xatolikda avtomatik retry + backoff"""
+    global _last_request_time
+
+    for attempt in range(max_retries):
+        # Rate limiting - so'rovlar orasida pauza
+        now = time.time()
+        elapsed = now - _last_request_time
+        if elapsed < MIN_REQUEST_INTERVAL:
+            await asyncio.sleep(MIN_REQUEST_INTERVAL - elapsed)
+
+        try:
+            _last_request_time = time.time()
+            # Sync funksiyani async da ishlatish
+            loop = asyncio.get_event_loop()
+            response = await loop.run_in_executor(
+                None, lambda: model.generate_content(prompt)
+            )
+            return response.text.strip()
+
+        except Exception as e:
+            err_str = str(e)
+            if "429" in err_str or "quota" in err_str.lower() or "rate" in err_str.lower():
+                if attempt < max_retries - 1:
+                    wait_time = (2 ** attempt) * 10  # 10s, 20s, 40s
+                    await asyncio.sleep(wait_time)
+                    continue
+                else:
+                    raise Exception(
+                        "⏳ AI servisi hozir band. Iltimos 1-2 daqiqadan keyin qayta urinib ko'ring.\n\n"
+                        "💡 Sabab: Gemini API kunlik bepul limitga yetdi."
+                    )
+            raise e
+
+    raise Exception("Maksimal urinishlar soni tugadi.")
+
 
 SYSTEM_PROMPT = """Siz shaxsiy AI yordamchisiz. Foydalanuvchi o'zbek tilida gaplashadi.
 
@@ -36,10 +81,7 @@ Muhim: Foydalanuvchi sizni "bot" deb emas, "yordamchi" deb his qilsin."""
 
 
 async def analyze_intent(text: str) -> dict:
-    """
-    Xabar niyatini aniqlash - qaysi funksiyaga tegishli
-    Returns: {intent, action, data}
-    """
+    """Xabar niyatini aniqlash"""
     prompt = f"""Quyidagi xabarni tahlil qil va JSON formatida javob ber:
 
 Xabar: "{text}"
@@ -57,38 +99,22 @@ JSON formatda qaytarish kerak (boshqa hech narsa yozma):
         "kategoriya": null
     }},
     "murakkablik": "oddiy|murakkab"
-}}
-
-Misollar:
-- "Akbardan 500 ming oldim" → intent: "qarz", action: "qoshish"
-- "Bugun nima qilishim kerak?" → intent: "reja", action: "korish"  
-- "Kino uchun 50k sarfladim" → intent: "xarajat", action: "qoshish"
-- "Qarzlarim haqida" → intent: "qarz", action: "korish"
-- "Ertaga soat 10 da uchrashuv bor" → intent: "eslatma", action: "yaratish"
-"""
+}}"""
 
     try:
-        response = flash_model.generate_content(prompt)
-        text_response = response.text.strip()
-        # JSON ni tozalash
+        text_response = await _rate_limited_generate(flash_model, prompt)
         if "```json" in text_response:
             text_response = text_response.split("```json")[1].split("```")[0]
         elif "```" in text_response:
             text_response = text_response.split("```")[1].split("```")[0]
         return json.loads(text_response.strip())
-    except Exception as e:
-        return {
-            "intent": "savol",
-            "action": "boshqa",
-            "data": {},
-            "murakkablik": "oddiy"
-        }
+    except Exception:
+        return {"intent": "savol", "action": "boshqa", "data": {}, "murakkablik": "oddiy"}
 
 
 async def generate_response(user_message: str, context: str = "", use_pro: bool = False) -> str:
     """Foydalanuvchiga javob generatsiya qilish"""
     model = pro_model if use_pro else flash_model
-
     full_prompt = f"""{SYSTEM_PROMPT}
 
 Hozirgi vaqt: {datetime.now().strftime('%Y-%m-%d %H:%M')}
@@ -100,14 +126,12 @@ Foydalanuvchi: {user_message}
 Yordamchi:"""
 
     try:
-        response = model.generate_content(full_prompt)
-        return response.text.strip()
+        return await _rate_limited_generate(model, full_prompt)
     except Exception as e:
-        return f"❌ Xatolik yuz berdi: {str(e)}\n\nIltimos qayta urinib ko'ring."
+        return f"❌ Xatolik yuz berdi: {str(e)}"
 
 
 async def generate_daily_plan(tasks_input: str) -> str:
-    """Kunlik reja yaratish"""
     prompt = f"""{SYSTEM_PROMPT}
 
 Foydalanuvchi bugun quyidagi vazifalarini aytdi:
@@ -120,16 +144,13 @@ Ularga asoslanib quyidagilarni qil:
 4. Formatni chiroyli va o'qilishi oson qil
 
 Faqat o'zbek tilida javob ber."""
-
     try:
-        response = pro_model.generate_content(prompt)
-        return response.text.strip()
+        return await _rate_limited_generate(pro_model, prompt)
     except Exception as e:
         return f"❌ Reja yaratishda xatolik: {str(e)}"
 
 
 async def generate_debt_analysis(debts: list) -> str:
-    """Qarzlar tahlili"""
     if not debts:
         return "✅ Hozircha hech qanday qarz yo'q!"
 
@@ -146,24 +167,20 @@ Qarzlar ro'yxati:
 {debt_text}
 
 Quyidagilarni qil:
-1. Umumiy hisobni ko'rsat (men berganlar va men olganlar)
+1. Umumiy hisobni ko'rsat
 2. Eng katta qarzni ajratib ko'rsat
 3. Muddati yaqin qarzlar bo'lsa ogohlantir
 4. Umumiy moliyaviy holat haqida qisqa tavsiya ber
 
 O'zbek tilida, chiroyli formatda javob ber."""
-
     try:
-        response = flash_model.generate_content(prompt)
-        return response.text.strip()
+        return await _rate_limited_generate(flash_model, prompt)
     except Exception as e:
         return f"❌ Tahlil qilishda xatolik: {str(e)}"
 
 
 async def generate_morning_brief(plans: list, debts: list, user_name: str = "Do'stim") -> str:
-    """Ertalabki brief generatsiya"""
     today = datetime.now().strftime("%d-%m-%Y, %A")
-
     plans_text = "\n".join([p.get('tasks', '') for p in plans]) if plans else "Bugungi reja yo'q"
     urgent_debts = [d for d in debts if d.get('due_date')]
 
@@ -174,66 +191,46 @@ Ertalabki brief yaratish uchun ma'lumotlar:
 - Bugungi rejalar: {plans_text}
 - Muddatli qarzlar: {len(urgent_debts)} ta
 
-Quyidagilarni o'z ichiga olgan ertalabki xabar yoz:
-1. Salomlashish va kun tilagi
-2. Bugungi muhim vazifalar (borsa)
-3. Muddatli qarzlar eslatmasi (borsa)
-4. Kun uchun motivatsion so'z
-
 Qisqa, energik va ijobiy ohangda yoz. O'zbek tilida."""
-
     try:
-        response = flash_model.generate_content(prompt)
-        return response.text.strip()
+        return await _rate_limited_generate(flash_model, prompt)
     except Exception as e:
         return f"🌅 Xayrli tong, {user_name}!\n\nBugun ham samarali kun bo'lsin! 💪"
 
 
 async def generate_evening_report(plans: list, expenses: list) -> str:
-    """Kechki hisobot generatsiya"""
     prompt = f"""{SYSTEM_PROMPT}
 
 Kechki hisobot uchun:
 - Bugungi reja: {len(plans)} ta vazifa
 - Bugungi xarajatlar: {len(expenses)} ta
 
-Qisqa kechki yakunlovchi xabar yoz:
-1. Bugunni baholash
-2. Ertangi kun uchun eslatma
-3. Dam olish tilagi
-
-O'zbek tilida, iliq ohangda."""
-
+Qisqa kechki yakunlovchi xabar yoz. O'zbek tilida, iliq ohangda."""
     try:
-        response = flash_model.generate_content(prompt)
-        return response.text.strip()
+        return await _rate_limited_generate(flash_model, prompt)
     except Exception as e:
         return "🌙 Xayrli kech! Bugungi kun uchun rahmat. Ertaga yangi imkoniyatlar kutmoqda! 😊"
 
 
 async def process_voice_to_text(audio_path: str) -> str:
-    """
-    Audio faylni matnga o'girish - Gemini ishlatiladi
-    """
     try:
-        myfile = genai.upload_file(audio_path)
-        response = flash_model.generate_content([
-            "Bu audio faylni o'zbek tiliga transkripsiya qil. Faqat transkripsiya matni, boshqa hech narsa yozma.",
-            myfile
-        ])
+        loop = asyncio.get_event_loop()
+        myfile = await loop.run_in_executor(None, lambda: genai.upload_file(audio_path))
+        response = await loop.run_in_executor(
+            None,
+            lambda: flash_model.generate_content([
+                "Bu audio faylni o'zbek tiliga transkripsiya qil. Faqat transkripsiya matni, boshqa hech narsa yozma.",
+                myfile
+            ])
+        )
         return response.text.strip()
     except Exception as e:
         return f"Audio qayta ishlashda xatolik: {str(e)}"
 
 
 def should_use_external_ai(intent_data: dict) -> tuple:
-    """
-    Tashqi AI ga yo'naltirish kerakmi?
-    Returns: (should_redirect, message)
-    """
     murakkab = intent_data.get("murakkablik") == "murakkab"
     intent = intent_data.get("intent", "")
-
     if murakkab and intent in ["kod", "matematika", "ilmiy"]:
         return True, (
             "🤖 Bu savol murakkab ko'rinadi. Quyidagi AI lardan biridan foydalanishingiz mumkin:\n\n"
