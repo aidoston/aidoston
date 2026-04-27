@@ -213,26 +213,15 @@ O'zbek tilida, iliq ohangda."""
 
 async def process_voice_to_text(audio_path: str) -> str:
     """
-    Audio faylni matnga o'girish - Whisper ishlatiladi
+    Audio faylni matnga o'girish - Gemini ishlatiladi
     """
     try:
-        import whisper
-        model = whisper.load_model("base")
-        result = model.transcribe(audio_path, language="uz")
-        return result["text"].strip()
-    except ImportError:
-        # Whisper o'rnatilmagan bo'lsa Gemini ishlatiladi
-        try:
-            with open(audio_path, "rb") as f:
-                audio_data = f.read()
-            myfile = genai.upload_file(audio_path)
-            response = flash_model.generate_content([
-                "Bu audio faylni o'zbek tiliga transkripsiya qil. Faqat transkripsiya matni.",
-                myfile
-            ])
-            return response.text.strip()
-        except Exception as e:
-            return f"Audio o'qishda xatolik: {str(e)}"
+        myfile = genai.upload_file(audio_path)
+        response = flash_model.generate_content([
+            "Bu audio faylni o'zbek tiliga transkripsiya qil. Faqat transkripsiya matni, boshqa hech narsa yozma.",
+            myfile
+        ])
+        return response.text.strip()
     except Exception as e:
         return f"Audio qayta ishlashda xatolik: {str(e)}"
 

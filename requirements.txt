@@ -1,6 +1,5 @@
 python-telegram-bot==21.6
 google-generativeai==0.8.3
-openai-whisper==20231117
 APScheduler==3.10.4
 aiohttp==3.10.5
 aiosqlite==0.20.0
