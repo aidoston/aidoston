@@ -1,0 +1,11 @@
+python-telegram-bot==21.6
+google-generativeai==0.8.3
+openai-whisper==20231117
+APScheduler==3.10.4
+aiohttp==3.10.5
+aiosqlite==0.20.0
+python-dotenv==1.0.1
+pytz==2024.1
+ffmpeg-python==0.2.0
+pydub==0.25.1
+httpx==0.27.2
