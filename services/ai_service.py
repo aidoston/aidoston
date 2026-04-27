@@ -15,8 +15,8 @@ genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 
 # gemini-1.5-flash: 1500 req/kun bepul (gemini-2.0-flash dan ko'p)
 # gemini-1.5-flash-8b: eng ko'p bepul quota
-flash_model = genai.GenerativeModel("gemini-1.5-flash")
-pro_model = genai.GenerativeModel("gemini-1.5-pro")
+flash_model = genai.GenerativeModel("gemini-1.5-flash-8b")
+pro_model = genai.GenerativeModel("gemini-1.5-flash")
 
 # Rate limiting - so'rovlar orasida minimal vaqt
 _last_request_time = 0
