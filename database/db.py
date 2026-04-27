@@ -1,450 +1,294 @@
 """
-Database - barcha ma'lumotlarni saqlash
-SQLite ishlatiladi, Railway da ham ishlaydi
+Database - PostgreSQL (Railway)
+aiosqlite o'rniga asyncpg ishlatiladi
 """
 
-import aiosqlite
+import asyncpg
 import os
-from datetime import datetime
-from typing import Optional, List, Dict, Any
+from datetime import datetime, timedelta
+from typing import List, Dict
 
-import pathlib
-_data_dir = pathlib.Path(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "."))
-_data_dir.mkdir(parents=True, exist_ok=True)
-DB_PATH = str(_data_dir / "bot_data.db")
+_pool = None
+
+
+async def get_pool() -> asyncpg.Pool:
+    global _pool
+    if _pool is None:
+        database_url = os.getenv("DATABASE_URL")
+        if not database_url:
+            raise ValueError("❌ DATABASE_URL o'rnatilmagan! Railway PostgreSQL ni ulang.")
+        if database_url.startswith("postgres://"):
+            database_url = database_url.replace("postgres://", "postgresql://", 1)
+        _pool = await asyncpg.create_pool(database_url, min_size=1, max_size=10)
+    return _pool
 
 
 async def init_db():
-    """Barcha jadvallarni yaratish"""
-    async with aiosqlite.connect(DB_PATH) as db:
-        # Qarzlar jadvali
-        await db.execute("""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS debts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 person_name TEXT NOT NULL,
                 amount REAL NOT NULL,
                 currency TEXT DEFAULT 'UZS',
-                debt_type TEXT NOT NULL,  -- 'men_berdim' yoki 'men_oldim'
+                debt_type TEXT NOT NULL,
                 description TEXT,
                 due_date TEXT,
                 is_paid INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                paid_at TEXT
+                created_at TIMESTAMP DEFAULT NOW(),
+                paid_at TIMESTAMP
             )
         """)
-
-        # Kunlik rejalar jadvali
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS plans (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 plan_date TEXT NOT NULL,
-                tasks TEXT NOT NULL,  -- JSON format
+                tasks TEXT NOT NULL,
                 priority TEXT DEFAULT 'normal',
                 is_completed INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT NOW()
             )
         """)
-
-        # Xarajatlar jadvali
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 amount REAL NOT NULL,
                 currency TEXT DEFAULT 'UZS',
                 category TEXT,
                 description TEXT,
-                expense_date TEXT DEFAULT CURRENT_TIMESTAMP
+                expense_date TIMESTAMP DEFAULT NOW()
             )
         """)
-
-        # Daromadlar jadvali
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS incomes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 amount REAL NOT NULL,
                 currency TEXT DEFAULT 'UZS',
                 source TEXT,
                 description TEXT,
-                income_date TEXT DEFAULT CURRENT_TIMESTAMP
+                income_date TIMESTAMP DEFAULT NOW()
             )
         """)
-
-        # Eslatmalar jadvali
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS reminders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 message TEXT NOT NULL,
                 remind_at TEXT NOT NULL,
                 is_sent INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT NOW()
             )
         """)
-
-        # Muhim sanalar
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS important_dates (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 title TEXT NOT NULL,
                 event_date TEXT NOT NULL,
                 repeat_yearly INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT NOW()
             )
         """)
-
-        await db.commit()
-    print("✅ Database tayyor!")
-
-
-# ==================== QARZ FUNKSIYALARI ====================
-
-async def add_debt(user_id: int, person_name: str, amount: float,
-                   currency: str, debt_type: str, description: str = "",
-                   due_date: str = None) -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            INSERT INTO debts (user_id, person_name, amount, currency, debt_type, description, due_date)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (user_id, person_name, amount, currency, debt_type, description, due_date))
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def get_all_debts(user_id: int) -> List[Dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT * FROM debts WHERE user_id = ? AND is_paid = 0
-            ORDER BY created_at DESC
-        """, (user_id,))
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
-
-
-async def mark_debt_paid(debt_id: int, user_id: int) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            UPDATE debts SET is_paid = 1, paid_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND user_id = ?
-        """, (debt_id, user_id))
-        await db.commit()
-        return cursor.rowcount > 0
-
-
-async def get_debt_summary(user_id: int) -> Dict:
-    """Qarzlar umumiy hisobi"""
-    async with aiosqlite.connect(DB_PATH) as db:
-        # Men berdim (menga qarzdorlar)
-        cursor = await db.execute("""
-            SELECT SUM(amount), currency FROM debts
-            WHERE user_id = ? AND debt_type = 'men_berdim' AND is_paid = 0
-            GROUP BY currency
-        """, (user_id,))
-        gave = await cursor.fetchall()
-
-        # Men oldim (men qarzman)
-        cursor = await db.execute("""
-            SELECT SUM(amount), currency FROM debts
-            WHERE user_id = ? AND debt_type = 'men_oldim' AND is_paid = 0
-            GROUP BY currency
-        """, (user_id,))
-        took = await cursor.fetchall()
-
-        return {"men_berdim": gave, "men_oldim": took}
-
-
-# ==================== REJA FUNKSIYALARI ====================
-
-async def add_plan(user_id: int, plan_date: str, tasks: str, priority: str = "normal") -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            INSERT INTO plans (user_id, plan_date, tasks, priority)
-            VALUES (?, ?, ?, ?)
-        """, (user_id, plan_date, tasks, priority))
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def get_today_plans(user_id: int) -> List[Dict]:
-    today = datetime.now().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT * FROM plans WHERE user_id = ? AND plan_date = ?
-            ORDER BY created_at DESC
-        """, (user_id, today))
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
-
-
-# ==================== XARAJAT FUNKSIYALARI ====================
-
-async def add_expense(user_id: int, amount: float, currency: str,
-                      category: str, description: str = "") -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            INSERT INTO expenses (user_id, amount, currency, category, description)
-            VALUES (?, ?, ?, ?, ?)
-        """, (user_id, amount, currency, category, description))
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def add_income(user_id: int, amount: float, currency: str,
-                     source: str, description: str = "") -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            INSERT INTO incomes (user_id, amount, currency, source, description)
-            VALUES (?, ?, ?, ?, ?)
-        """, (user_id, amount, currency, source, description))
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def get_monthly_summary(user_id: int, year: int, month: int) -> Dict:
-    """Oylik moliyaviy hisobot"""
-    month_str = f"{year}-{month:02d}"
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            SELECT SUM(amount), currency FROM expenses
-            WHERE user_id = ? AND strftime('%Y-%m', expense_date) = ?
-            GROUP BY currency
-        """, (user_id, month_str))
-        expenses = await cursor.fetchall()
-
-        cursor = await db.execute("""
-            SELECT SUM(amount), currency FROM incomes
-            WHERE user_id = ? AND strftime('%Y-%m', income_date) = ?
-            GROUP BY currency
-        """, (user_id, month_str))
-        incomes = await cursor.fetchall()
-
-        cursor = await db.execute("""
-            SELECT category, SUM(amount) FROM expenses
-            WHERE user_id = ? AND strftime('%Y-%m', expense_date) = ?
-            GROUP BY category ORDER BY SUM(amount) DESC
-        """, (user_id, month_str))
-        by_category = await cursor.fetchall()
-
-        return {
-            "expenses": expenses,
-            "incomes": incomes,
-            "by_category": by_category
-        }
-
-
-# ==================== ESLATMA FUNKSIYALARI ====================
-
-async def add_reminder(user_id: int, message: str, remind_at: str) -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        cursor = await db.execute("""
-            INSERT INTO reminders (user_id, message, remind_at)
-            VALUES (?, ?, ?)
-        """, (user_id, message, remind_at))
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def get_pending_reminders() -> List[Dict]:
-    """Yuborilmagan eslatmalarni olish"""
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT * FROM reminders
-            WHERE is_sent = 0 AND remind_at <= ?
-        """, (now,))
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
-
-
-async def mark_reminder_sent(reminder_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE reminders SET is_sent = 1 WHERE id = ?", (reminder_id,))
-        await db.commit()
-
-
-async def get_upcoming_debts(user_id: int, days: int = 3) -> List[Dict]:
-    """Yaqin kunlarda to'lanishi kerak qarzlar"""
-    from datetime import timedelta
-    deadline = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
-    today = datetime.now().strftime("%Y-%m-%d")
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT * FROM debts
-            WHERE user_id = ? AND is_paid = 0
-            AND due_date IS NOT NULL
-            AND due_date BETWEEN ? AND ?
-            ORDER BY due_date ASC
-        """, (user_id, today, deadline))
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
-
-
-# ==================== HAFTALIK MAQSADLAR ====================
-
-async def add_goal(user_id: int, title: str, target_date: str, category: str = "umumiy") -> int:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS goals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 title TEXT NOT NULL,
                 category TEXT DEFAULT 'umumiy',
                 target_date TEXT,
                 progress INTEGER DEFAULT 0,
                 is_done INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT NOW()
             )
         """)
-        cursor = await db.execute("""
-            INSERT INTO goals (user_id, title, category, target_date)
-            VALUES (?, ?, ?, ?)
-        """, (user_id, title, category, target_date))
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def get_active_goals(user_id: int) -> List[Dict]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS goals (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                category TEXT DEFAULT 'umumiy',
-                target_date TEXT,
-                progress INTEGER DEFAULT 0,
-                is_done INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        await db.commit()
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT * FROM goals WHERE user_id = ? AND is_done = 0
-            ORDER BY target_date ASC
-        """, (user_id,))
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
-
-
-async def update_goal_progress(goal_id: int, user_id: int, progress: int) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        is_done = 1 if progress >= 100 else 0
-        cursor = await db.execute("""
-            UPDATE goals SET progress = ?, is_done = ? WHERE id = ? AND user_id = ?
-        """, (progress, is_done, goal_id, user_id))
-        await db.commit()
-        return cursor.rowcount > 0
-
-
-# ==================== BYUDJET ====================
-
-async def set_monthly_budget(user_id: int, amount: float, currency: str = "UZS", month: str = None) -> int:
-    if not month:
-        month = datetime.now().strftime("%Y-%m")
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS budgets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
                 amount REAL NOT NULL,
                 currency TEXT DEFAULT 'UZS',
                 month TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMP DEFAULT NOW(),
                 UNIQUE(user_id, month)
             )
         """)
-        cursor = await db.execute("""
-            INSERT INTO budgets (user_id, amount, currency, month)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, month) DO UPDATE SET amount=excluded.amount
-        """, (user_id, amount, currency, month))
-        await db.commit()
-        return cursor.lastrowid
-
-
-async def get_monthly_budget(user_id: int, month: str = None) -> Dict:
-    if not month:
-        month = datetime.now().strftime("%Y-%m")
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS budgets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                amount REAL NOT NULL,
-                currency TEXT DEFAULT 'UZS',
-                month TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(user_id, month)
-            )
-        """)
-        await db.commit()
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT * FROM budgets WHERE user_id = ? AND month = ?
-        """, (user_id, month))
-        row = await cursor.fetchone()
-        return dict(row) if row else {}
-
-
-# ==================== KATEGORIYALAR BYUDJETI ====================
-
-async def get_expenses_by_category_month(user_id: int, month: str = None) -> List[Dict]:
-    if not month:
-        month = datetime.now().strftime("%Y-%m")
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("""
-            SELECT category, SUM(amount) as total, currency, COUNT(*) as count
-            FROM expenses
-            WHERE user_id = ? AND strftime('%Y-%m', expense_date) = ?
-            GROUP BY category, currency
-            ORDER BY total DESC
-        """, (user_id, month))
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
-
-
-# ==================== KUNLIK STREAK ====================
-
-async def update_streak(user_id: int) -> int:
-    """Foydalanuvchi har kuni botga kirsa streak oshadi"""
-    today = datetime.now().strftime("%Y-%m-%d")
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS streaks (
-                user_id INTEGER PRIMARY KEY,
+                user_id BIGINT PRIMARY KEY,
                 current_streak INTEGER DEFAULT 1,
                 last_active TEXT,
                 longest_streak INTEGER DEFAULT 1
             )
         """)
-        await db.commit()
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM streaks WHERE user_id = ?", (user_id,))
-        row = await cursor.fetchone()
+    print("✅ Database (PostgreSQL) tayyor!")
 
+
+# ==================== QARZ ====================
+
+async def add_debt(user_id, person_name, amount, currency, debt_type, description="", due_date=None):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("""
+            INSERT INTO debts (user_id, person_name, amount, currency, debt_type, description, due_date)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id
+        """, user_id, person_name, amount, currency, debt_type, description, due_date)
+        return row["id"]
+
+async def get_all_debts(user_id):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM debts WHERE user_id=$1 AND is_paid=0 ORDER BY created_at DESC", user_id)
+        return [dict(r) for r in rows]
+
+async def mark_debt_paid(debt_id, user_id):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        res = await conn.execute("UPDATE debts SET is_paid=1, paid_at=NOW() WHERE id=$1 AND user_id=$2", debt_id, user_id)
+        return res.split()[-1] != "0"
+
+async def get_debt_summary(user_id):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        gave = await conn.fetch("SELECT SUM(amount), currency FROM debts WHERE user_id=$1 AND debt_type='men_berdim' AND is_paid=0 GROUP BY currency", user_id)
+        took = await conn.fetch("SELECT SUM(amount), currency FROM debts WHERE user_id=$1 AND debt_type='men_oldim' AND is_paid=0 GROUP BY currency", user_id)
+        return {"men_berdim": [dict(r) for r in gave], "men_oldim": [dict(r) for r in took]}
+
+async def get_upcoming_debts(user_id, days=3):
+    deadline = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d")
+    today = datetime.now().strftime("%Y-%m-%d")
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM debts WHERE user_id=$1 AND is_paid=0 AND due_date IS NOT NULL AND due_date BETWEEN $2 AND $3 ORDER BY due_date ASC", user_id, today, deadline)
+        return [dict(r) for r in rows]
+
+
+# ==================== REJA ====================
+
+async def add_plan(user_id, plan_date, tasks, priority="normal"):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("INSERT INTO plans (user_id, plan_date, tasks, priority) VALUES ($1,$2,$3,$4) RETURNING id", user_id, plan_date, tasks, priority)
+        return row["id"]
+
+async def get_today_plans(user_id):
+    today = datetime.now().strftime("%Y-%m-%d")
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM plans WHERE user_id=$1 AND plan_date=$2 ORDER BY created_at DESC", user_id, today)
+        return [dict(r) for r in rows]
+
+
+# ==================== XARAJAT ====================
+
+async def add_expense(user_id, amount, currency, category, description=""):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("INSERT INTO expenses (user_id, amount, currency, category, description) VALUES ($1,$2,$3,$4,$5) RETURNING id", user_id, amount, currency, category, description)
+        return row["id"]
+
+async def add_income(user_id, amount, currency, source, description=""):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("INSERT INTO incomes (user_id, amount, currency, source, description) VALUES ($1,$2,$3,$4,$5) RETURNING id", user_id, amount, currency, source, description)
+        return row["id"]
+
+async def get_monthly_summary(user_id, year, month):
+    month_str = f"{year}-{month:02d}"
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        expenses = await conn.fetch("SELECT SUM(amount), currency FROM expenses WHERE user_id=$1 AND TO_CHAR(expense_date,'YYYY-MM')=$2 GROUP BY currency", user_id, month_str)
+        incomes = await conn.fetch("SELECT SUM(amount), currency FROM incomes WHERE user_id=$1 AND TO_CHAR(income_date,'YYYY-MM')=$2 GROUP BY currency", user_id, month_str)
+        by_cat = await conn.fetch("SELECT category, SUM(amount) FROM expenses WHERE user_id=$1 AND TO_CHAR(expense_date,'YYYY-MM')=$2 GROUP BY category ORDER BY SUM(amount) DESC", user_id, month_str)
+        return {"expenses": [dict(r) for r in expenses], "incomes": [dict(r) for r in incomes], "by_category": [dict(r) for r in by_cat]}
+
+async def get_expenses_by_category_month(user_id, month=None):
+    if not month:
+        month = datetime.now().strftime("%Y-%m")
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT category, SUM(amount) as total, currency, COUNT(*) as count FROM expenses WHERE user_id=$1 AND TO_CHAR(expense_date,'YYYY-MM')=$2 GROUP BY category, currency ORDER BY total DESC", user_id, month)
+        return [dict(r) for r in rows]
+
+
+# ==================== ESLATMA ====================
+
+async def add_reminder(user_id, message, remind_at):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("INSERT INTO reminders (user_id, message, remind_at) VALUES ($1,$2,$3) RETURNING id", user_id, message, remind_at)
+        return row["id"]
+
+async def get_pending_reminders():
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM reminders WHERE is_sent=0 AND remind_at<=$1", now)
+        return [dict(r) for r in rows]
+
+async def mark_reminder_sent(reminder_id):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE reminders SET is_sent=1 WHERE id=$1", reminder_id)
+
+
+# ==================== MAQSADLAR ====================
+
+async def add_goal(user_id, title, target_date, category="umumiy"):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("INSERT INTO goals (user_id, title, category, target_date) VALUES ($1,$2,$3,$4) RETURNING id", user_id, title, category, target_date)
+        return row["id"]
+
+async def get_active_goals(user_id):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM goals WHERE user_id=$1 AND is_done=0 ORDER BY target_date ASC", user_id)
+        return [dict(r) for r in rows]
+
+async def update_goal_progress(goal_id, user_id, progress):
+    is_done = 1 if progress >= 100 else 0
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        res = await conn.execute("UPDATE goals SET progress=$1, is_done=$2 WHERE id=$3 AND user_id=$4", progress, is_done, goal_id, user_id)
+        return res.split()[-1] != "0"
+
+
+# ==================== BYUDJET ====================
+
+async def set_monthly_budget(user_id, amount, currency="UZS", month=None):
+    if not month:
+        month = datetime.now().strftime("%Y-%m")
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("INSERT INTO budgets (user_id, amount, currency, month) VALUES ($1,$2,$3,$4) ON CONFLICT(user_id,month) DO UPDATE SET amount=EXCLUDED.amount RETURNING id", user_id, amount, currency, month)
+        return row["id"]
+
+async def get_monthly_budget(user_id, month=None):
+    if not month:
+        month = datetime.now().strftime("%Y-%m")
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM budgets WHERE user_id=$1 AND month=$2", user_id, month)
+        return dict(row) if row else {}
+
+
+# ==================== STREAK ====================
+
+async def update_streak(user_id):
+    today = datetime.now().strftime("%Y-%m-%d")
+    yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM streaks WHERE user_id=$1", user_id)
         if not row:
-            await db.execute("""
-                INSERT INTO streaks (user_id, current_streak, last_active, longest_streak)
-                VALUES (?, 1, ?, 1)
-            """, (user_id, today))
-            await db.commit()
+            await conn.execute("INSERT INTO streaks (user_id, current_streak, last_active, longest_streak) VALUES ($1,1,$2,1)", user_id, today)
             return 1
-
         row = dict(row)
-        from datetime import timedelta
-        yesterday = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-
         if row["last_active"] == today:
             return row["current_streak"]
         elif row["last_active"] == yesterday:
@@ -453,27 +297,11 @@ async def update_streak(user_id: int) -> int:
         else:
             new_streak = 1
             longest = row["longest_streak"]
-
-        await db.execute("""
-            UPDATE streaks SET current_streak=?, last_active=?, longest_streak=?
-            WHERE user_id=?
-        """, (new_streak, today, longest, user_id))
-        await db.commit()
+        await conn.execute("UPDATE streaks SET current_streak=$1, last_active=$2, longest_streak=$3 WHERE user_id=$4", new_streak, today, longest, user_id)
         return new_streak
 
-
-async def get_streak(user_id: int) -> Dict:
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS streaks (
-                user_id INTEGER PRIMARY KEY,
-                current_streak INTEGER DEFAULT 1,
-                last_active TEXT,
-                longest_streak INTEGER DEFAULT 1
-            )
-        """)
-        await db.commit()
-        db.row_factory = aiosqlite.Row
-        cursor = await db.execute("SELECT * FROM streaks WHERE user_id = ?", (user_id,))
-        row = await cursor.fetchone()
+async def get_streak(user_id):
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM streaks WHERE user_id=$1", user_id)
         return dict(row) if row else {"current_streak": 0, "longest_streak": 0}
