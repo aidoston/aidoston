@@ -83,36 +83,51 @@ async def ai_answer(update: Update, context, text: str):
             return
         except Exception as e:
             err = str(e)
-            if "429" not in err and "quota" not in err.lower():
+            is_quota = any(w in err for w in ["429", "quota", "band", "limit", "Limit"])
+            if not is_quota:
                 await update.message.reply_text(f"❌ Xatolik: {err}")
                 return
-            # limit bo'lsa quyida fallback ishga tushadi
+            # Limit → pollinations bilan yaxshilash
+            try:
+                from services.multi_ai_service import get_fallback_response
+                fallback = await get_fallback_response(last["question"] + " (" + text + ")")
+                context.chat_data[f"last_{user_id}"] = {"question": last["question"], "answer": fallback}
+                await update.message.reply_text("✨ Yaxshilangan javob:\n\n" + fallback)
+                return
+            except Exception:
+                pass
 
-    # --- Asosiy AI javob ---
+    # --- Asosiy AI javob (Gemini) ---
     hard = is_hard_question(text)
+    gemini_ok = False
     try:
         response = await generate_response(text, use_pro=hard)
         context.chat_data[f"last_{user_id}"] = {"question": text, "answer": response}
         await update.message.reply_text(response)
+        gemini_ok = True
         return
     except Exception as e:
         err = str(e)
-        if "429" not in err and "quota" not in err.lower() and "band" not in err.lower():
+        # Gemini limit emas, boshqa xato → xatoni ko'rsat
+        is_quota_err = any(w in err for w in ["429", "quota", "band", "limit", "Limit"])
+        if not is_quota_err:
             await update.message.reply_text(f"❌ Xatolik: {err}")
             return
+        # Limit xatosi — pollinations ga o'tamiz
 
-    # --- Gemini limit tugadi → guruh botlarini mention qil ---
-    mention_msg = get_group_bots_mention(text)
-    if mention_msg and is_group(update):
-        await update.message.reply_text(
-            "⏳ Mening limitim tugadi. Guruh AI lari javob bersin:",
-        )
-        await context.bot.send_message(chat_id=chat_id, text=mention_msg)
-    else:
-        await update.message.reply_text(
-            "⏳ AI limiti tugadi. Ertaga soat 05:00 dan (Toshkent) qayta ishlaydi.\n"
-            "Guruhda AI botlarni qo'shib GROUP_AI_BOTS ni sozlang."
-        )
+    if not gemini_ok:
+        # --- Pollinations.ai fallback (API keysiz, bepul, cheksiz) ---
+        await update.message.chat.send_action("typing")
+        from services.multi_ai_service import get_fallback_response
+        fallback = await get_fallback_response(text)
+        context.chat_data[f"last_{user_id}"] = {"question": text, "answer": fallback}
+        await update.message.reply_text(fallback)
+
+        # Guruhda qo'shimcha AI botlarni ham mention qil
+        if is_group(update):
+            mention_msg = get_group_bots_mention(text)
+            if mention_msg:
+                await context.bot.send_message(chat_id=chat_id, text=mention_msg)
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
