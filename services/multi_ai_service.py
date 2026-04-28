@@ -1,147 +1,89 @@
 """
-Multi-AI Service: Gemini limit tugaganda Groq + DeepSeek ishga tushadi
-Javoblar bir-biriga tekshiriladi va eng yaxshisi qaytariladi
+Multi-AI Service — API key siz, bepul, cheksiz
+pollinations.ai ishlatadi (hech qanday ro'yxat shart emas)
+Javobni avtomatik 1-2 marta yaxshilatadi
 """
 
 import aiohttp
 import asyncio
-import os
-import json
-
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
 SYSTEM_UZ = (
-    "Siz yordamchi AI siz. Har doim o'zbek tilida, qisqa va aniq javob bering. "
-    "Do'stona ohangda gapiring."
+    "Siz yordam beruvchi AI siz. "
+    "FAQAT o'zbek tilida javob bering. "
+    "Aniq, to'liq va foydali bo'ling."
 )
 
+POLLINATIONS_URL = "https://text.pollinations.ai/"
 
-async def ask_groq(question: str) -> str | None:
-    if not GROQ_API_KEY:
-        return None
+
+async def _ask_pollinations(messages: list, model: str = "openai") -> str | None:
+    """pollinations.ai ga so'rov yuborish — API key shart emas"""
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": "llama-3.1-8b-instant",
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_UZ},
-                        {"role": "user", "content": question}
-                    ],
-                    "max_tokens": 1024,
-                    "temperature": 0.7
-                },
-                timeout=aiohttp.ClientTimeout(total=30)
+                POLLINATIONS_URL,
+                json={"messages": messages, "model": model, "seed": 42, "private": True},
+                timeout=aiohttp.ClientTimeout(total=60),
+                headers={"Content-Type": "application/json"}
             ) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    return data["choices"][0]["message"]["content"].strip()
+                    text = await resp.text()
+                    return text.strip() if text.strip() else None
     except Exception:
         pass
     return None
 
 
-async def ask_deepseek(question: str) -> str | None:
-    if not DEEPSEEK_API_KEY:
-        return None
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                "https://api.deepseek.com/chat/completions",
-                headers={"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"},
-                json={
-                    "model": "deepseek-chat",
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_UZ},
-                        {"role": "user", "content": question}
-                    ],
-                    "max_tokens": 1024,
-                    "temperature": 0.7
-                },
-                timeout=aiohttp.ClientTimeout(total=30)
-            ) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    return data["choices"][0]["message"]["content"].strip()
-    except Exception:
-        pass
-    return None
-
-
-async def cross_check_and_merge(question: str, answers: list[tuple[str, str]]) -> str:
+async def _improve_answer(question: str, draft: str, attempt: int) -> str:
     """
-    Bir nechta AI javoblarini taqqoslab eng yaxshisini tanlaydi.
-    answers: [("Groq", "javob..."), ("DeepSeek", "javob...")] kabi
+    Javobni yaxshilash — 'to'liqroq va aniqroq qil' deb qayta so'raydi
+    attempt: 1 yoki 2
     """
-    if not answers:
-        return "❌ Hech qaysi AI javob bera olmadi."
+    improve_instructions = [
+        "Bu javobni YANADA TO'LIQROQ va ANIQROQ qilib qayta yoz. Muhim tafsilotlarni qo'sh.",
+        "Endi bu javobni YANADA SODDA va TUSHUNARLI qilib yoz. Keraksiz qismlarni olib tashla, eng muhimini qoldir."
+    ]
 
-    if len(answers) == 1:
-        ai_name, ans = answers[0]
-        return f"🤖 {ai_name} javobi:\n\n{ans}"
+    messages = [
+        {"role": "system", "content": SYSTEM_UZ},
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": draft},
+        {"role": "user", "content": improve_instructions[attempt - 1]}
+    ]
 
-    # Ikkita yoki undan ko'p javob bo'lsa - Gemini bilan taqqoslaymiz
-    # Yoki oddiy: eng uzun va to'liq javobni tanlaymiz
-    # Avval Gemini bilan merge qilishga urinib ko'ramiz
-    try:
-        from services.ai_service import _rate_limited_generate, flash_model
-        answers_text = "\n\n".join([f"[{name}]: {ans}" for name, ans in answers])
-        merge_prompt = (
-            f"Quyida bir savolga turli AI larning javoblari berilgan.\n"
-            f"Savol: {question}\n\n"
-            f"{answers_text}\n\n"
-            f"Bu javoblarni tahlil qil:\n"
-            f"1. Umumiy to'g'ri fikrlarni birlashtir\n"
-            f"2. Noto'g'ri yoki ziddiyatli qismlarni olib tashla\n"
-            f"3. Faqat O'zbek tilida, bitta aniq va to'liq javob ber\n"
-            f"Qo'shimcha tushuntirma yozma, faqat yakuniy javob."
-        )
-        merged = await _rate_limited_generate(flash_model, merge_prompt)
-        ai_names = " + ".join([name for name, _ in answers])
-        return f"🤖 {ai_names} → tekshirildi:\n\n{merged}"
-    except Exception:
-        # Gemini ham ishlamasa, eng uzun javobni qaytaramiz
-        best_name, best_ans = max(answers, key=lambda x: len(x[1]))
-        return f"🤖 {best_name} javobi:\n\n{best_ans}"
+    improved = await _ask_pollinations(messages)
+    return improved if improved else draft
 
 
 async def get_fallback_response(question: str) -> str:
     """
-    Gemini 429 berganda ishga tushadi.
-    Groq va DeepSeek dan parallel javob oladi, tekshirib qaytaradi.
+    Gemini 429 bo'lganda ishga tushadi:
+    1. pollinations.ai dan javob oladi
+    2. Avtomatik 2 marta yaxshilaydi
+    3. Yakuniy javobni qaytaradi
     """
-    available_ais = []
-    if GROQ_API_KEY:
-        available_ais.append(("Groq", ask_groq))
-    if DEEPSEEK_API_KEY:
-        available_ais.append(("DeepSeek", ask_deepseek))
+    # 1-bosqich: dastlabki javob
+    messages = [
+        {"role": "system", "content": SYSTEM_UZ},
+        {"role": "user", "content": question}
+    ]
 
-    if not available_ais:
+    draft = await _ask_pollinations(messages)
+
+    if not draft:
+        # Boshqa model bilan urinib ko'rish
+        draft = await _ask_pollinations(messages, model="mistral")
+
+    if not draft:
         return (
-            "⏳ Gemini API kunlik limiti tugadi.\n\n"
-            "Ertaga soat 05:00 dan (Toshkent) qayta ishlaydi.\n\n"
-            "💡 Tezroq ishlashi uchun Railway Variables ga qo'shing:\n"
-            "• GROQ_API_KEY — bepul: console.groq.com\n"
-            "• DEEPSEEK_API_KEY — bepul: platform.deepseek.com"
-        )
-
-    # Barcha AI lardan parallel javob olish
-    tasks = [(name, fn(question)) for name, fn in available_ais]
-    results = await asyncio.gather(*[coro for _, coro in tasks], return_exceptions=True)
-
-    answers = []
-    for i, result in enumerate(results):
-        ai_name = available_ais[i][0]
-        if isinstance(result, str) and result:
-            answers.append((ai_name, result))
-
-    if not answers:
-        return (
-            "⏳ Barcha AI lar hozir band.\n\n"
+            "⏳ AI servislar hozir band.\n\n"
             "Bir oz kutib qayta urinib ko'ring."
         )
 
-    return await cross_check_and_merge(question, answers)
+    # 2-bosqich: 1-yaxshilash (to'liqroq)
+    improved1 = await _improve_answer(question, draft, attempt=1)
+
+    # 3-bosqich: 2-yaxshilash (soddalashtirish)
+    improved2 = await _improve_answer(question, improved1, attempt=2)
+
+    return f"🤖 AI javobi:\n\n{improved2}"

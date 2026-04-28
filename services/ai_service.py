@@ -51,10 +51,7 @@ async def _rate_limited_generate(model, prompt, max_retries=3):
                     await asyncio.sleep(wait_time)
                     continue
                 else:
-                    raise Exception(
-                        "⏳ AI servisi hozir band. Iltimos 1-2 daqiqadan keyin qayta urinib ko'ring.\n\n"
-                        "💡 Sabab: Gemini API kunlik bepul limitga yetdi."
-                    )
+                    raise Exception("QUOTA_EXCEEDED")
             raise e
 
     raise Exception("Maksimal urinishlar soni tugadi.")
@@ -128,7 +125,11 @@ Yordamchi:"""
     try:
         return await _rate_limited_generate(model, full_prompt)
     except Exception as e:
-        return f"❌ Xatolik yuz berdi: {str(e)}"
+        err = str(e)
+        if "QUOTA_EXCEEDED" in err or "429" in err or "quota" in err.lower():
+            from services.multi_ai_service import get_fallback_response
+            return await get_fallback_response(user_message)
+        return f"❌ Xatolik yuz berdi: {err}"
 
 
 async def generate_daily_plan(tasks_input: str) -> str:

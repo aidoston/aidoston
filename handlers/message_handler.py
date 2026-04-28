@@ -1,25 +1,27 @@
 """
-Matn xabarlarni qayta ishlash handleri
-- Admin: barcha funksiyalar (qarz, reja, xarajat...)
-- Guruh a'zolari: AI savol-javob (Gemini + fallback)
+Matn xabarlarni qayta ishlash
+- Admin: to'liq funksiyalar
+- Guruh: AI savol-javob + avtomatik yaxshilash + bot mention fallback
 """
 
 import os
-import json
-from datetime import datetime, timedelta
+from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 
 from database import (
-    add_debt, get_all_debts, get_debt_summary,
+    add_debt, get_all_debts,
     add_plan, get_today_plans,
-    add_expense, add_income,
-    add_reminder
+    add_expense, add_income, add_reminder
 )
 from services import (
     analyze_intent, generate_response,
     generate_daily_plan, generate_debt_analysis,
     should_use_external_ai
+)
+from services.multi_ai_service import (
+    is_improve_request, is_hard_question,
+    get_group_bots_mention, improve_response
 )
 from utils.formatters import format_debt_list, format_currency, format_plan
 
@@ -32,114 +34,137 @@ def is_admin(user_id: int) -> bool:
     return user_id == ADMIN_USER_ID
 
 
-def is_group_chat(update: Update) -> bool:
-    return update.effective_chat.type in ("group", "supergroup", "channel")
+def is_group(update: Update) -> bool:
+    return update.effective_chat.type in ("group", "supergroup")
 
 
-def bot_is_mentioned(update: Update, context) -> bool:
-    """Guruhda bot mention qilinganmi yoki reply bo'lganmi"""
+def bot_mentioned(update: Update, context) -> bool:
     msg = update.message
     if not msg:
         return False
-    # Reply to bot
     if msg.reply_to_message and msg.reply_to_message.from_user:
         if msg.reply_to_message.from_user.id == context.bot.id:
             return True
-    # @mention
     if msg.entities:
-        for entity in msg.entities:
-            if entity.type == "mention":
-                mention_text = msg.text[entity.offset: entity.offset + entity.length]
-                bot_username = f"@{context.bot.username}"
-                if mention_text.lower() == bot_username.lower():
+        for e in msg.entities:
+            if e.type == "mention":
+                name = msg.text[e.offset:e.offset + e.length]
+                if name.lower() == f"@{context.bot.username}".lower():
                     return True
     return False
 
 
-async def handle_group_question(update: Update, context, text: str):
-    """Guruh a'zolari uchun AI javob — Gemini yoki fallback"""
-    await update.message.chat.send_action("typing")
-    # Bot mention ni matndan olib tashlash
-    if context.bot.username:
-        text = text.replace(f"@{context.bot.username}", "").strip()
-    if not text:
-        await update.message.reply_text("❓ Savolingizni yozing.")
-        return
+def clean_text(text: str, bot_username: str) -> str:
+    return text.replace(f"@{bot_username}", "").strip()
 
+
+async def ai_answer(update: Update, context, text: str):
+    """
+    AI javob beradi. Xatolik bo'lsa guruh botlarini mention qiladi.
+    Oldingi javob saqlangan bo'lsa va yaxshilash so'ralsa — improve qiladi.
+    """
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+    await update.message.chat.send_action("typing")
+
+    # --- Yaxshilash so'rovi (to'liqroq, aniqroq...) ---
+    last = context.chat_data.get(f"last_{user_id}")
+    if last and is_improve_request(text):
+        try:
+            improved = await improve_response(last["question"], last["answer"], text)
+            context.chat_data[f"last_{user_id}"] = {
+                "question": last["question"],
+                "answer": improved
+            }
+            await update.message.reply_text(
+                f"✨ Yaxshilangan javob:\n\n{improved}",
+                reply_to_message_id=update.message.message_id
+            )
+            return
+        except Exception as e:
+            err = str(e)
+            if "429" not in err and "quota" not in err.lower():
+                await update.message.reply_text(f"❌ Xatolik: {err}")
+                return
+            # limit bo'lsa quyida fallback ishga tushadi
+
+    # --- Asosiy AI javob ---
+    hard = is_hard_question(text)
     try:
-        response = await generate_response(text)
+        response = await generate_response(text, use_pro=hard)
+        context.chat_data[f"last_{user_id}"] = {"question": text, "answer": response}
         await update.message.reply_text(response)
+        return
     except Exception as e:
         err = str(e)
-        if "429" in err or "quota" in err.lower() or "band" in err.lower() or "limit" in err.lower():
-            # Gemini limit → fallback AIs
-            await update.message.reply_text("⏳ Boshqa AI lardan so'rayapman...")
-            from services.multi_ai_service import get_fallback_response
-            fallback = await get_fallback_response(text)
-            await update.message.reply_text(fallback)
-        else:
+        if "429" not in err and "quota" not in err.lower() and "band" not in err.lower():
             await update.message.reply_text(f"❌ Xatolik: {err}")
+            return
+
+    # --- Gemini limit tugadi → guruh botlarini mention qil ---
+    mention_msg = get_group_bots_mention(text)
+    if mention_msg and is_group(update):
+        await update.message.reply_text(
+            "⏳ Mening limitim tugadi. Guruh AI lari javob bersin:",
+        )
+        await context.bot.send_message(chat_id=chat_id, text=mention_msg)
+    else:
+        await update.message.reply_text(
+            "⏳ AI limiti tugadi. Ertaga soat 05:00 dan (Toshkent) qayta ishlaydi.\n"
+            "Guruhda AI botlarni qo'shib GROUP_AI_BOTS ni sozlang."
+        )
 
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Barcha matn xabarlarni qayta ishlash"""
     if not update.message or not update.message.text:
         return
 
     user_id = update.effective_user.id
     text = update.message.text.strip()
-
-    # === GURUH CHATI ===
-    if is_group_chat(update):
-        if bot_is_mentioned(update, context):
-            await handle_group_question(update, context, text)
-        return  # mention bo'lmasa guruhda jim turadi
-
-    # === SHAXSIY CHAT ===
-    if not is_admin(user_id):
-        # Shaxsiy chatda admin bo'lmasa — faqat AI savol-javob
-        await handle_group_question(update, context, text)
+    if context.bot.username:
+        text = clean_text(text, context.bot.username)
+    if not text:
         return
 
-    await update.message.chat.send_action("typing")
-
-    # Admin uchun to'liq funksiyalar
-    intent_data = await analyze_intent(text)
-    intent = intent_data.get("intent", "savol")
-    action = intent_data.get("action", "boshqa")
-    data = intent_data.get("data", {})
-
-    should_redirect, redirect_msg = should_use_external_ai(intent_data)
-    if should_redirect:
-        await update.message.reply_text(redirect_msg, parse_mode="Markdown")
+    # === GURUH ===
+    if is_group(update):
+        if bot_mentioned(update, context):
+            await ai_answer(update, context, text)
         return
 
-    if intent == "qarz":
-        await handle_debt_intent(update, context, action, data, text)
-    elif intent == "reja":
-        await handle_plan_intent(update, context, action, data, text)
-    elif intent == "xarajat":
-        await handle_expense_intent(update, context, action, data, text)
-    elif intent == "daromad":
-        await handle_income_intent(update, context, action, data, text)
-    elif intent == "eslatma":
-        await handle_reminder_intent(update, context, action, data, text)
-    elif intent == "hisobot":
-        await handle_report_intent(update, context, text)
+    # === SHAXSIY CHAT — admin ===
+    if is_admin(user_id):
+        await update.message.chat.send_action("typing")
+        intent_data = await analyze_intent(text)
+        intent = intent_data.get("intent", "savol")
+        action = intent_data.get("action", "boshqa")
+        data = intent_data.get("data", {})
+
+        should_redirect, redirect_msg = should_use_external_ai(intent_data)
+        if should_redirect:
+            await update.message.reply_text(redirect_msg, parse_mode="Markdown")
+            return
+
+        if intent == "qarz":
+            await handle_debt_intent(update, context, action, data, text)
+        elif intent == "reja":
+            await handle_plan_intent(update, context, action, data, text)
+        elif intent == "xarajat":
+            await handle_expense_intent(update, context, action, data, text)
+        elif intent == "daromad":
+            await handle_income_intent(update, context, action, data, text)
+        elif intent == "eslatma":
+            await handle_reminder_intent(update, context, action, data, text)
+        elif intent == "hisobot":
+            await handle_report_intent(update, context, text)
+        else:
+            await ai_answer(update, context, text)
     else:
-        try:
-            response = await generate_response(text)
-            await update.message.reply_text(response)
-        except Exception as e:
-            err = str(e)
-            if "429" in err or "quota" in err.lower() or "band" in err.lower():
-                await update.message.reply_text("⏳ Boshqa AI lardan so'rayapman...")
-                from services.multi_ai_service import get_fallback_response
-                fallback = await get_fallback_response(text)
-                await update.message.reply_text(fallback)
-            else:
-                await update.message.reply_text(f"❌ Xatolik: {err}")
+        # Shaxsiy chatda admin bo'lmasa — faqat AI savol-javob
+        await ai_answer(update, context, text)
 
+
+# ===================== ADMIN HANDLERS =====================
 
 async def handle_debt_intent(update, context, action, data, original_text):
     user_id = update.effective_user.id
@@ -147,7 +172,7 @@ async def handle_debt_intent(update, context, action, data, original_text):
         debts = await get_all_debts(user_id)
         analysis = await generate_debt_analysis(debts)
         keyboard = [[
-            InlineKeyboardButton("✅ To'landi deb belgilash", callback_data="debt_pay_menu"),
+            InlineKeyboardButton("✅ To'landi", callback_data="debt_pay_menu"),
             InlineKeyboardButton("➕ Yangi qarz", callback_data="debt_add_menu")
         ]]
         await update.message.reply_text(analysis, reply_markup=InlineKeyboardMarkup(keyboard))
@@ -165,39 +190,34 @@ async def handle_debt_intent(update, context, action, data, original_text):
                 currency=valyuta, debt_type=debt_type,
                 description=original_text, due_date=data.get("sana")
             )
-            debt_text = (
-                f"{'💸 Bergan' if debt_type == 'men_berdim' else '💰 Olgan'} qarz\n"
-                f"👤 {person}\n💵 {format_currency(float(amount), valyuta)}\n"
-                f"📅 {datetime.now().strftime('%d.%m.%Y')}\n📝 {original_text}"
-            )
             if DEBT_CHANNEL_ID:
                 try:
-                    await context.bot.send_message(chat_id=DEBT_CHANNEL_ID, text=debt_text)
+                    await context.bot.send_message(chat_id=DEBT_CHANNEL_ID, text=(
+                        f"{'💸 Bergan' if debt_type == 'men_berdim' else '💰 Olgan'} qarz\n"
+                        f"👤 {person}\n💵 {format_currency(float(amount), valyuta)}\n"
+                        f"📅 {datetime.now().strftime('%d.%m.%Y')}\n📝 {original_text}"
+                    ))
                 except Exception:
                     pass
             emoji = "💸" if debt_type == "men_berdim" else "💰"
             direction = "bergansiz" if debt_type == "men_berdim" else "olgansiz"
             await update.message.reply_text(
-                f"{emoji} Qarz saqlandi!\n\n👤 Shaxs: {person}\n"
-                f"💵 Miqdor: {format_currency(float(amount), valyuta)}\n"
-                f"📊 Holat: {person}ga {direction}\n🆔 ID: #{debt_id}"
+                f"{emoji} Qarz saqlandi!\n\n👤 {person}\n"
+                f"💵 {format_currency(float(amount), valyuta)}\n"
+                f"📊 {person}ga {direction}\n🆔 #{debt_id}"
             )
         else:
-            response = await generate_response(
-                original_text,
-                context="Foydalanuvchi qarz haqida gapirdi lekin kimga/kimdan va qancha miqdor aniq emas. Aniq ma'lumotlarni so'ra."
-            )
-            await update.message.reply_text(response)
+            resp = await generate_response(original_text,
+                context="Qarz haqida gapirdi lekin kimga/kimdan va miqdor aniq emas. So'ra.")
+            await update.message.reply_text(resp)
 
     elif action == "tolash":
         debts = await get_all_debts(user_id)
         if not debts:
             await update.message.reply_text("✅ To'lanadigan qarz yo'q!")
             return
-        debt_list = format_debt_list(debts)
         await update.message.reply_text(
-            f"📋 Qarzlar ro'yxati:\n\n{debt_list}\n\n"
-            "Qaysi qarzni to'landi deb belgilash kerak? ID raqamini yuboring (masalan: #3)"
+            f"📋 Qarzlar:\n\n{format_debt_list(debts)}\n\nQaysi ID? (masalan: #3)"
         )
         context.user_data["awaiting_debt_pay"] = True
 
@@ -207,24 +227,26 @@ async def handle_plan_intent(update, context, action, data, original_text):
     if action == "korish":
         plans = await get_today_plans(user_id)
         if plans:
-            plan_text = "\n\n".join([format_plan(p) for p in plans])
-            await update.message.reply_text(f"📅 Bugungi rejalar:\n\n{plan_text}")
+            await update.message.reply_text(
+                "📅 Bugungi rejalar:\n\n" + "\n\n".join([format_plan(p) for p in plans])
+            )
         else:
             await update.message.reply_text(
-                "📅 Bugun uchun reja yo'q.\n\nReja tuzish uchun vazifalaringizni yozing!\n"
-                "Masalan: 'Bugun: soat 9 da uchrashuv, bank, sport zalga borish'"
+                "📅 Bugun uchun reja yo'q.\n\nMisol: 'Bugun: soat 9 uchrashuv, bank, sport'"
             )
     elif action == "yaratish":
         plan = await generate_daily_plan(original_text)
         today = datetime.now().strftime("%Y-%m-%d")
-        plan_id = await add_plan(user_id=user_id, plan_date=today, tasks=original_text, priority="normal")
-        channel_text = f"📅 {datetime.now().strftime('%d.%m.%Y')} - Kunlik Reja\n\n{plan}"
+        await add_plan(user_id=user_id, plan_date=today, tasks=original_text, priority="normal")
         if PLAN_CHANNEL_ID:
             try:
-                await context.bot.send_message(chat_id=PLAN_CHANNEL_ID, text=channel_text)
+                await context.bot.send_message(
+                    chat_id=PLAN_CHANNEL_ID,
+                    text=f"📅 {datetime.now().strftime('%d.%m.%Y')} - Kunlik Reja\n\n{plan}"
+                )
             except Exception:
                 pass
-        await update.message.reply_text(f"✅ Reja saqlandi va kanalga yuborildi!\n\n{plan}")
+        await update.message.reply_text(f"✅ Reja saqlandi!\n\n{plan}")
 
 
 async def handle_expense_intent(update, context, action, data, original_text):
@@ -237,11 +259,11 @@ async def handle_expense_intent(update, context, action, data, original_text):
                           category=kategoriya, description=original_text)
         await update.message.reply_text(
             f"💸 Xarajat saqlandi!\n\n💵 {format_currency(float(amount), valyuta)}\n"
-            f"🏷️ Kategoriya: {kategoriya}\n📝 {original_text}"
+            f"🏷️ {kategoriya}\n📝 {original_text}"
         )
     else:
-        response = await generate_response(original_text, context="Foydalanuvchi xarajat haqida gapirdi lekin miqdor aniq emas.")
-        await update.message.reply_text(response)
+        resp = await generate_response(original_text, context="Xarajat miqdori aniq emas, so'ra.")
+        await update.message.reply_text(resp)
 
 
 async def handle_income_intent(update, context, action, data, original_text):
@@ -255,8 +277,8 @@ async def handle_income_intent(update, context, action, data, original_text):
             f"💰 Daromad saqlandi!\n\n💵 {format_currency(float(amount), valyuta)}\n📝 {original_text}"
         )
     else:
-        response = await generate_response(original_text)
-        await update.message.reply_text(response)
+        resp = await generate_response(original_text)
+        await update.message.reply_text(resp)
 
 
 async def handle_reminder_intent(update, context, action, data, original_text):
@@ -264,13 +286,10 @@ async def handle_reminder_intent(update, context, action, data, original_text):
     sana = data.get("sana")
     if sana:
         await add_reminder(user_id=user_id, message=original_text, remind_at=sana)
-        await update.message.reply_text(
-            f"⏰ Eslatma o'rnatildi!\n\n📝 {original_text}\n🕐 Vaqti: {sana}"
-        )
+        await update.message.reply_text(f"⏰ Eslatma o'rnatildi!\n\n📝 {original_text}\n🕐 {sana}")
     else:
         await update.message.reply_text(
-            "⏰ Eslatma uchun vaqtni ham ayting!\n\n"
-            "Masalan: 'Ertaga soat 10 da do'xtorga borish'"
+            "⏰ Vaqtni ham ayting!\nMasalan: 'Ertaga soat 10 da do'xtorga borish'"
         )
 
 
@@ -279,7 +298,8 @@ async def handle_report_intent(update, context, original_text):
         InlineKeyboardButton("📅 Bugungi reja", callback_data="report_today_plan"),
         InlineKeyboardButton("💰 Qarzlar", callback_data="report_debts"),
     ], [
-        InlineKeyboardButton("💸 Bu oylik xarajat", callback_data="report_monthly_expense"),
+        InlineKeyboardButton("💸 Oylik xarajat", callback_data="report_monthly_expense"),
         InlineKeyboardButton("📊 Umumiy holat", callback_data="report_summary"),
     ]]
-    await update.message.reply_text("📊 Qaysi hisobotni ko'rmoqchisiz?", reply_markup=InlineKeyboardMarkup(keyboard))
+    await update.message.reply_text("📊 Qaysi hisobotni ko'rmoqchisiz?",
+                                    reply_markup=InlineKeyboardMarkup(keyboard))
